@@ -61,7 +61,7 @@ fn summary(out: std::process::Output) -> Result<SyncResult> {
     let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
     let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
     if !out.status.success() {
-        return Err(Error::Git(explain(&stderr)));
+        return Err(Error::Git(explain(&super::runner::failure_text(&out))));
     }
     let text = [stdout, stderr]
         .into_iter()

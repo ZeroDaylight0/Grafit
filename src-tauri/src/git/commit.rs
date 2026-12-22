@@ -2,7 +2,8 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use super::runner::{run, run_with_stdin};
+use super::ops::{in_head, on_disk, stage};
+use super::runner::{pathspec, run, run_with_stdin};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Deserialize)]
@@ -27,13 +28,24 @@ pub struct CommitResult {
     pub files: usize,
 }
 
-fn pathspec(files: &[String]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    for f in files {
-        buf.extend_from_slice(f.as_bytes());
-        buf.push(0);
+/// A commit of chosen files is impossible in the middle of a merge or cherry-pick, and
+/// staging a file that still has conflict markers would mark it as resolved. Both are
+/// refused before anything is staged.
+fn check_unfinished(repo: &Path, files: &[String]) -> Result<()> {
+    let state = super::advanced::operation_state(repo)?;
+    if state.conflicts.iter().any(|c| files.contains(c)) {
+        return Err(Error::Other(
+            "Some of these files still have conflicts. Resolve them first.".into(),
+        ));
     }
-    buf
+    let git_dir = run(repo, &["rev-parse", "--absolute-git-dir"])?;
+    let git_dir = Path::new(git_dir.trim());
+    if git_dir.join("MERGE_HEAD").exists() || git_dir.join("CHERRY_PICK_HEAD").exists() {
+        return Err(Error::Other(
+            "A merge or another operation is not finished yet. Continue or abort it first.".into(),
+        ));
+    }
+    Ok(())
 }
 
 /// Stages exactly `plan.files` (including deletions) and commits only them,
@@ -68,12 +80,20 @@ pub fn commit_one(repo: &Path, plan: &CommitPlan) -> Result<CommitResult> {
         return Err(Error::Other("No files selected for the commit".into()));
     }
 
-    let spec = pathspec(&plan.files);
-    run_with_stdin(
-        repo,
-        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &spec,
-    )?;
+    if !plan.files.is_empty() {
+        check_unfinished(repo, &plan.files)?;
+    }
+    stage(repo, &plan.files)?;
+    // A file that was added and then deleted without ever being committed is gone from the
+    // index now; git would reject the whole commit because of it.
+    let (present, missing): (Vec<String>, Vec<String>) =
+        plan.files.iter().cloned().partition(|f| on_disk(repo, f));
+    let mut files = present;
+    files.extend(in_head(repo, &missing)?);
+    if files.is_empty() && !plan.files.is_empty() {
+        return Err(Error::Other("No files selected for the commit".into()));
+    }
+    let spec = pathspec(&files);
 
     let mut args = vec!["commit", "-m", message];
     let description = plan.description.as_deref().map(str::trim).unwrap_or("");
@@ -83,7 +103,7 @@ pub fn commit_one(repo: &Path, plan: &CommitPlan) -> Result<CommitResult> {
     if plan.amend {
         args.push("--amend");
     }
-    if plan.files.is_empty() {
+    if files.is_empty() {
         // Amend only the message.
         args.push("--only");
         run(repo, &args)?;
@@ -96,7 +116,7 @@ pub fn commit_one(repo: &Path, plan: &CommitPlan) -> Result<CommitResult> {
     Ok(CommitResult {
         oid,
         message: message.to_string(),
-        files: plan.files.len(),
+        files: files.len(),
     })
 }
 
@@ -179,6 +199,73 @@ mod tests {
                 .trim()
                 .is_empty()
         );
+    }
+
+    #[test]
+    fn special_names_do_not_pull_in_other_files() {
+        let dir = repo();
+        let p = dir.path();
+        for f in ["[ab].txt", "a.txt"] {
+            fs::write(p.join(f), "1").unwrap();
+        }
+        run(p, &["add", "."]).unwrap();
+        run(p, &["commit", "-m", "init"]).unwrap();
+        for f in ["[ab].txt", "a.txt"] {
+            fs::write(p.join(f), "changed").unwrap();
+        }
+        commit_one(p, &plan("route", &["[ab].txt"])).unwrap();
+        let names = run(p, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+        assert_eq!(names.trim(), "[ab].txt");
+        assert_eq!(run(p, &["status", "--porcelain"]).unwrap(), " M a.txt\n");
+    }
+
+    #[test]
+    fn commits_changes_already_staged_as_deleted_or_renamed() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("old.txt"), "old\n").unwrap();
+        fs::write(p.join("name.txt"), "one\ntwo\nthree\n").unwrap();
+        commit_one(p, &plan("add", &["old.txt", "name.txt"])).unwrap();
+        run(p, &["rm", "-q", "old.txt"]).unwrap();
+        run(p, &["mv", "name.txt", "renamed.txt"]).unwrap();
+        // Added to the index, then deleted: nothing to commit, and no reason to fail.
+        fs::write(p.join("gone.txt"), "x").unwrap();
+        run(p, &["add", "gone.txt"]).unwrap();
+        fs::remove_file(p.join("gone.txt")).unwrap();
+
+        let files = ["old.txt", "renamed.txt", "name.txt", "gone.txt"];
+        commit_one(p, &plan("tidy", &files)).unwrap();
+        assert_eq!(run(p, &["status", "--porcelain"]).unwrap(), "");
+        assert_eq!(run(p, &["ls-files"]).unwrap(), "renamed.txt\n");
+    }
+
+    #[test]
+    fn a_conflicted_file_is_not_marked_resolved_by_a_failed_commit() {
+        let dir = repo();
+        let p = dir.path();
+        let save = |text: &str| {
+            fs::write(p.join("a.txt"), text).unwrap();
+            commit_one(p, &plan(text.trim(), &["a.txt"])).unwrap();
+        };
+        save("base\n");
+        run(p, &["switch", "-q", "-c", "side"]).unwrap();
+        save("side\n");
+        run(p, &["switch", "-q", "main"]).unwrap();
+        save("main\n");
+        let e = run(p, &["merge", "side"]).unwrap_err();
+        assert!(e.to_string().contains("CONFLICT"), "{e}");
+
+        assert!(commit_one(p, &plan("oops", &["a.txt"])).is_err());
+        let state = super::super::advanced::operation_state(p).unwrap();
+        assert_eq!(state.conflicts, ["a.txt"]);
+        fs::write(p.join("b.txt"), "b").unwrap();
+        assert!(commit_one(p, &plan("other", &["b.txt"])).is_err());
+
+        fs::write(p.join("a.txt"), "both\n").unwrap();
+        run(p, &["add", "a.txt"]).unwrap();
+        super::super::advanced::continue_operation(p).unwrap();
+        let message = run(p, &["log", "-1", "--format=%B"]).unwrap();
+        assert_eq!(message.trim(), "Merge branch 'side'");
     }
 
     #[test]

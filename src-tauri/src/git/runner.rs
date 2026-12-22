@@ -15,6 +15,24 @@ pub struct GitBinary {
     pub source: &'static str,
 }
 
+/// Settings from the user's git config that would change output Grafit parses. Without
+/// these, `diff.noprefix` breaks staging of single hunks (`git apply` expects `a/` and
+/// `b/`), and `log.showSignature` mixes signature checks into the history.
+const FIXED_CONFIG: [&str; 12] = [
+    "-c",
+    "core.quotepath=false",
+    "-c",
+    "color.ui=false",
+    "-c",
+    "color.diff=false",
+    "-c",
+    "diff.noprefix=false",
+    "-c",
+    "diff.mnemonicPrefix=false",
+    "-c",
+    "log.showSignature=false",
+];
+
 static GIT: OnceLock<GitBinary> = OnceLock::new();
 
 fn probe(path: &Path, source: &'static str) -> Option<GitBinary> {
@@ -145,7 +163,7 @@ pub fn run_raw_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Resu
     let output = base_command(&git.path)
         .current_dir(dir)
         .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+        .args(FIXED_CONFIG)
         .args(args)
         .output()?;
     super::cmdlog::record(
@@ -168,7 +186,7 @@ pub fn run_with_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<String>
     let started = std::time::Instant::now();
     let mut child = base_command(&git.path)
         .current_dir(dir)
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+        .args(FIXED_CONFIG)
         .args(args)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -198,10 +216,43 @@ pub fn run_with_stdin(dir: &Path, args: &[&str], input: &[u8]) -> Result<String>
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        Err(Error::Git(
-            String::from_utf8_lossy(&output.stderr).trim().to_string(),
-        ))
+        Err(Error::Git(failure_text(&output)))
     }
+}
+
+/// What git said when it failed. Merge conflicts and "nothing to commit" are printed to
+/// stdout, so an error made of stderr alone would be empty.
+pub fn failure_text(output: &Output) -> String {
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    if stderr.is_empty() {
+        stdout
+    } else if stdout.contains("CONFLICT (") {
+        format!("{stdout}\n{stderr}")
+    } else {
+        stderr
+    }
+}
+
+/// A path as a pathspec that matches only that path. Git reads `[id].ts` as a pattern that
+/// also matches `i.ts` and `d.ts`, so discarding one file could throw away another. Plain
+/// names stay as they are, which keeps the command log readable.
+pub fn literal(path: &str) -> String {
+    if path.starts_with(':') || path.contains(['*', '?', '[', '\\']) {
+        format!(":(literal){path}")
+    } else {
+        path.to_string()
+    }
+}
+
+/// NUL-separated [`literal`] paths for `--pathspec-from-file=- --pathspec-file-nul`.
+pub fn pathspec<S: AsRef<str>>(files: &[S]) -> Vec<u8> {
+    let mut buf = Vec::new();
+    for f in files {
+        buf.extend_from_slice(literal(f.as_ref()).as_bytes());
+        buf.push(0);
+    }
+    buf
 }
 
 /// Runs git in `dir` and returns stdout, turning a non-zero exit into an error.
@@ -215,8 +266,7 @@ pub fn run_env(dir: &Path, args: &[&str], envs: &[(String, String)]) -> Result<S
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     } else {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        Err(Error::Git(stderr.trim().to_string()))
+        Err(Error::Git(failure_text(&output)))
     }
 }
 
@@ -260,7 +310,7 @@ pub fn stream(
     let mut child = base_command(&git.path)
         .current_dir(dir)
         .envs(envs.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .args(["-c", "core.quotepath=false", "-c", "color.ui=false"])
+        .args(FIXED_CONFIG)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())

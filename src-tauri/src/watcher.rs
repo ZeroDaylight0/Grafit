@@ -22,7 +22,17 @@ fn is_noise(root: &Path, path: &Path) -> bool {
         Some(Component::Normal(first)) if first == ".git" => match parts.next() {
             Some(Component::Normal(second)) => {
                 let s = second.to_string_lossy();
-                !(s == "index" || s == "HEAD" || s == "refs" || s == "MERGE_HEAD")
+                // Everything that moves a branch or starts and ends an operation.
+                !matches!(
+                    s.as_ref(),
+                    "index"
+                        | "HEAD"
+                        | "refs"
+                        | "packed-refs"
+                        | "MERGE_HEAD"
+                        | "CHERRY_PICK_HEAD"
+                        | "REVERT_HEAD"
+                )
             }
             _ => true,
         },
@@ -85,6 +95,7 @@ mod tests {
         assert!(is_noise(root, Path::new("/r/.git/logs/HEAD")));
         assert!(!is_noise(root, Path::new("/r/.git/index")));
         assert!(!is_noise(root, Path::new("/r/.git/HEAD")));
+        assert!(!is_noise(root, Path::new("/r/.git/packed-refs")));
         assert!(!is_noise(root, Path::new("/r/src/main.rs")));
         assert!(!is_noise(root, Path::new("/r/Cargo.lock")));
     }

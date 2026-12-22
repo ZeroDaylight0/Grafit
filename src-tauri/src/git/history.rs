@@ -2,7 +2,7 @@ use std::path::Path;
 
 use serde::Serialize;
 
-use super::runner::{run, run_raw};
+use super::runner::{literal, run, run_raw};
 use crate::error::{Error, Result};
 
 #[derive(Debug, Clone, Serialize)]
@@ -101,6 +101,8 @@ pub fn log(repo: &Path, limit: u32, skip: u32) -> Result<Vec<Commit>> {
         &[
             "log",
             "--exclude=refs/grafit/*",
+            // Stashes have their own list; here they would add "index on main" commits.
+            "--exclude=refs/stash",
             "--all",
             "--topo-order",
             &n,
@@ -205,9 +207,9 @@ pub fn commit_diff(repo: &Path, oid: &str, file: &str, full: bool) -> Result<Dif
     let parent = format!("{oid}^");
     let root = is_root(repo, oid)?;
     let mut args: Vec<&str> = if root {
-        vec!["show", "--format=", "-M", oid]
+        vec!["show", "--no-ext-diff", "--format=", "-M", oid]
     } else {
-        vec!["diff", "-M", parent.as_str(), oid]
+        vec!["diff", "--no-ext-diff", "-M", parent.as_str(), oid]
     };
     // Limited to the new path alone, git cannot see a rename and shows the whole file as
     // added. With the old path in the pathspec too, the diff shows only what changed.
@@ -216,10 +218,9 @@ pub fn commit_diff(repo: &Path, oid: &str, file: &str, full: bool) -> Result<Dif
     } else {
         renamed_from(repo, &[&parent, oid], file)?
     };
-    args.extend(["--", file]);
-    if let Some(old) = old_path.as_deref() {
-        args.push(old);
-    }
+    let (file, old_path) = (literal(file), old_path.as_deref().map(literal));
+    args.extend(["--", &file]);
+    args.extend(old_path.as_deref());
     let limit = if full { usize::MAX } else { DIFF_LIMIT };
     let (text, truncated) = super::runner::run_limited(repo, &args, limit)?;
     Ok(Diff::new(text, truncated))

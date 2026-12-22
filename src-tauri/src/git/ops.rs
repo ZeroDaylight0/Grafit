@@ -6,8 +6,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use super::history::{DIFF_LIMIT, Diff};
-use super::runner::run_limited_ok;
-use super::runner::{run, run_raw, run_with_stdin};
+use super::runner::{literal, pathspec, run, run_limited_ok, run_raw, run_with_stdin};
 use crate::error::{Error, Result};
 
 /// Object ids and refs coming from the UI must never be parsed as options.
@@ -18,24 +17,46 @@ fn check_arg(value: &str, what: &str) -> Result<()> {
     Ok(())
 }
 
-fn pathspec(files: &[String]) -> Vec<u8> {
-    let mut buf = Vec::new();
-    for f in files {
-        buf.extend_from_slice(f.as_bytes());
-        buf.push(0);
+/// Whether the path exists in the working tree (a dangling symlink counts).
+pub(crate) fn on_disk(repo: &Path, file: &str) -> bool {
+    std::fs::symlink_metadata(repo.join(file)).is_ok()
+}
+
+/// The given paths that the last commit has.
+pub(crate) fn in_head(repo: &Path, files: &[String]) -> Result<Vec<String>> {
+    if files.is_empty() {
+        return Ok(Vec::new());
     }
-    buf
+    let input: String = files.iter().map(|f| format!("HEAD:{f}\n")).collect();
+    let out = run_with_stdin(repo, &["cat-file", "--batch-check"], input.as_bytes())?;
+    Ok(files
+        .iter()
+        .zip(out.lines())
+        .filter(|(_, line)| !line.ends_with(" missing"))
+        .map(|(f, _)| f.clone())
+        .collect())
 }
 
 pub fn stage(repo: &Path, files: &[String]) -> Result<()> {
-    if files.is_empty() {
-        return Ok(());
+    let (present, missing): (Vec<&String>, Vec<&String>) =
+        files.iter().partition(|f| on_disk(repo, f));
+    if !present.is_empty() {
+        run_with_stdin(
+            repo,
+            &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
+            &pathspec(&present),
+        )?;
     }
-    run_with_stdin(
-        repo,
-        &["add", "-A", "--pathspec-from-file=-", "--pathspec-file-nul"],
-        &pathspec(files),
-    )?;
+    if !missing.is_empty() {
+        // `git add` fails on a file whose deletion is staged already (`git rm`, `git mv`):
+        // it is neither in the index nor on disk. `update-index` takes that as done.
+        let mut paths = Vec::new();
+        for f in &missing {
+            paths.extend_from_slice(f.as_bytes());
+            paths.push(0);
+        }
+        run_with_stdin(repo, &["update-index", "--remove", "-z", "--stdin"], &paths)?;
+    }
     Ok(())
 }
 
@@ -133,7 +154,8 @@ pub fn discard(repo: &Path, items: &[DiscardItem]) -> Result<()> {
 
 fn clean_paths(repo: &Path, files: &[&str]) -> Result<()> {
     let mut args = vec!["clean", "-f", "-q", "--"];
-    args.extend_from_slice(files);
+    let files: Vec<String> = files.iter().map(|f| literal(f)).collect();
+    args.extend(files.iter().map(String::as_str));
     run(repo, &args)?;
     Ok(())
 }
@@ -145,7 +167,7 @@ pub fn worktree_diff(repo: &Path, file: &str, untracked: bool, full: bool) -> Re
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
         run_limited_ok(
             repo,
-            &["diff", "--no-index", "--", null, file],
+            &["diff", "--no-ext-diff", "--no-index", "--", null, file],
             limit,
             &[0, 1],
         )?
@@ -156,13 +178,17 @@ pub fn worktree_diff(repo: &Path, file: &str, untracked: bool, full: bool) -> Re
         if has_head {
             // A staged rename: include the old path, or the file shows as entirely new.
             let old = super::history::renamed_from(repo, &["HEAD"], file)?;
-            let mut args = vec!["diff", "-M", "HEAD", "--", file];
-            if let Some(old) = old.as_deref() {
-                args.push(old);
-            }
+            let (file, old) = (literal(file), old.as_deref().map(literal));
+            let mut args = vec!["diff", "--no-ext-diff", "-M", "HEAD", "--", &file];
+            args.extend(old.as_deref());
             run_limited_ok(repo, &args, limit, &[0])?
         } else {
-            run_limited_ok(repo, &["diff", "--cached", "--", file], limit, &[0])?
+            run_limited_ok(
+                repo,
+                &["diff", "--no-ext-diff", "--cached", "--", &literal(file)],
+                limit,
+                &[0],
+            )?
         }
     };
     Ok(Diff::new(text, truncated))
@@ -209,7 +235,13 @@ pub fn revert(repo: &Path, oid: &str) -> Result<()> {
 
 pub fn cherry_pick(repo: &Path, oid: &str) -> Result<()> {
     check_arg(oid, "commit")?;
-    run(repo, &["cherry-pick", oid])?;
+    // Like a revert, a merge is copied as the changes it brought to its first parent.
+    let parents = run(repo, &["rev-list", "--parents", "-n1", oid])?;
+    if parents.split_whitespace().count() > 2 {
+        run(repo, &["cherry-pick", "-m", "1", oid])?;
+    } else {
+        run(repo, &["cherry-pick", oid])?;
+    }
     Ok(())
 }
 
@@ -248,6 +280,7 @@ pub fn abort_operation(repo: &Path) -> Result<()> {
         return Ok(());
     };
     run(repo, &cmd)?;
+    super::advanced::clean_rebase_files(repo);
     Ok(())
 }
 
@@ -266,7 +299,7 @@ pub fn tags(repo: &Path) -> Result<Vec<Tag>> {
         &[
             "for-each-ref",
             "--sort=-creatordate",
-            "--format=%(refname:short)%1f%(objectname:short)%1f%(contents:subject)%1f%(creatordate:unix)",
+            "--format=%(refname:lstrip=2)%1f%(objectname:short)%1f%(contents:subject)%1f%(creatordate:unix)",
             "refs/tags",
         ],
     )?;
@@ -434,6 +467,62 @@ mod tests {
             "one\n"
         );
         assert!(!p.join("new.txt").exists());
+    }
+
+    #[test]
+    fn discarding_a_name_with_brackets_leaves_other_files_alone() {
+        let dir = repo();
+        let p = dir.path();
+        fs::write(p.join("[id].ts"), "route\n").unwrap();
+        commit(p, "i.ts", "one\n", "first");
+        fs::write(p.join("[id].ts"), "changed\n").unwrap();
+        fs::write(p.join("i.ts"), "precious\n").unwrap();
+        fs::write(p.join("[xy].md"), "new\n").unwrap();
+        fs::write(p.join("x.md"), "precious\n").unwrap();
+
+        let d = worktree_diff(p, "[id].ts", false, false).unwrap();
+        assert!(!d.text.contains("precious"), "{}", d.text);
+        let item = |path: &str, untracked| DiscardItem {
+            path: path.into(),
+            untracked,
+        };
+        discard(p, &[item("[id].ts", false), item("[xy].md", true)]).unwrap();
+        assert!(!p.join("[xy].md").exists());
+        let read = |f: &str| fs::read_to_string(p.join(f)).unwrap().replace('\r', "");
+        assert_eq!(read("[id].ts"), "route\n");
+        assert_eq!(read("i.ts"), "precious\n");
+        assert_eq!(read("x.md"), "precious\n");
+    }
+
+    #[test]
+    fn a_merge_commit_can_be_cherry_picked() {
+        let dir = repo();
+        let p = dir.path();
+        commit(p, "a.txt", "1\n", "first");
+        run(p, &["branch", "target"]).unwrap();
+        run(p, &["switch", "-q", "-c", "side"]).unwrap();
+        commit(p, "side.txt", "s\n", "side");
+        run(p, &["switch", "-q", "main"]).unwrap();
+        commit(p, "b.txt", "b\n", "main work");
+        run(p, &["merge", "-q", "--no-edit", "side"]).unwrap();
+        let merge = run(p, &["rev-parse", "HEAD"]).unwrap();
+        run(p, &["switch", "-q", "target"]).unwrap();
+        cherry_pick(p, merge.trim()).unwrap();
+        assert!(p.join("side.txt").exists() && !p.join("b.txt").exists());
+    }
+
+    #[test]
+    fn a_tag_named_like_a_branch_keeps_its_name() {
+        let dir = repo();
+        let p = dir.path();
+        commit(p, "a.txt", "1\n", "first");
+        run(p, &["branch", "v1"]).unwrap();
+        tag_create(p, "v1", "HEAD", None).unwrap();
+        assert_eq!(tags(p).unwrap()[0].name, "v1");
+        let branches = super::super::branches::list(p).unwrap();
+        assert!(branches.iter().any(|b| b.name == "v1"));
+        super::super::branches::checkout(p, "v1").unwrap();
+        tag_delete(p, "v1").unwrap();
     }
 
     #[test]

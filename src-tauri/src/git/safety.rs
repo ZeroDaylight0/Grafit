@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use super::ops::ResetMode;
-use super::runner::{run, run_env, run_raw};
+use super::runner::{failure_text, run, run_env, run_raw, run_raw_env};
 use super::status;
 use crate::error::{Error, Result};
 
@@ -339,13 +339,36 @@ pub fn worktree_tree(repo: &Path) -> Result<String> {
     // Starting from the real index keeps its stat cache, so unchanged files are not re-read.
     if real.exists() {
         std::fs::copy(&real, &temp)?;
+        // Git compares file times with the time of the index to notice an edit made right
+        // after `git add`. A copy with a newer time would hide it, and the recovery point
+        // would keep the staged text instead of the edited one.
+        let time = std::fs::metadata(&real)?.modified()?;
+        std::fs::File::options()
+            .write(true)
+            .open(&temp)?
+            .set_modified(time)?;
     }
     let envs = vec![(
         "GIT_INDEX_FILE".to_string(),
         temp.to_string_lossy().into_owned(),
     )];
-    let tree = run_env(repo, &["add", "-A"], &envs)
-        .and_then(|_| run_env(repo, &["write-tree"], &envs))
+    let tree = run_raw_env(repo, &["add", "-A", "--ignore-errors"], &envs)
+        .and_then(|out| {
+            // A folder with a freshly created repository inside (no commits yet) cannot be
+            // added by git. That must not block every reset and rebase; anything else that
+            // could not be saved still does.
+            let errors = String::from_utf8_lossy(&out.stderr);
+            let only_empty_repos = errors.contains("does not have a commit checked out")
+                && errors
+                    .lines()
+                    .filter(|l| l.starts_with("error:"))
+                    .all(|l| l.ends_with("does not have a commit checked out"));
+            if out.status.success() || only_empty_repos {
+                run_env(repo, &["write-tree"], &envs)
+            } else {
+                Err(Error::Git(failure_text(&out)))
+            }
+        })
         .map(|t| t.trim().to_string());
     let _ = std::fs::remove_file(&temp);
     tree
@@ -608,6 +631,33 @@ mod tests {
 
     fn read(p: &Path, file: &str) -> String {
         fs::read_to_string(p.join(file)).unwrap()
+    }
+
+    #[test]
+    fn an_edit_right_after_staging_is_saved() {
+        let d = repo();
+        let p = d.path();
+        // Same length, same moment: git tells the two apart only by the time of the index.
+        for i in 0..20 {
+            fs::write(p.join("a.txt"), format!("staged {i:02}\n")).unwrap();
+            run(p, &["add", "a.txt"]).unwrap();
+            fs::write(p.join("a.txt"), format!("edited {i:02}\n")).unwrap();
+            let tree = worktree_tree(p).unwrap();
+            let saved = run(p, &["show", &format!("{tree}:a.txt")]).unwrap();
+            assert_eq!(saved, format!("edited {i:02}\n"));
+        }
+    }
+
+    #[test]
+    fn an_empty_repository_inside_does_not_block_a_snapshot() {
+        let d = repo();
+        let p = d.path();
+        fs::create_dir(p.join("inner")).unwrap();
+        run(&p.join("inner"), &["init", "-q"]).unwrap();
+        fs::write(p.join("new.txt"), "n\n").unwrap();
+        let id = snapshot(p, "reset", &[]).unwrap().unwrap();
+        let saved = run(p, &["ls-tree", "--name-only", &format!("{PREFIX}{id}")]).unwrap();
+        assert!(saved.contains("new.txt"));
     }
 
     #[test]

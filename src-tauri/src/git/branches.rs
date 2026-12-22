@@ -20,7 +20,7 @@ pub fn list(repo: &Path) -> Result<Vec<Branch>> {
         repo,
         &[
             "for-each-ref",
-            "--format=%(refname)%1f%(refname:short)%1f%(HEAD)%1f%(upstream:short)%1f%(objectname:short)",
+            "--format=%(refname)%1f%(refname:lstrip=2)%1f%(HEAD)%1f%(upstream:short)%1f%(objectname:short)",
             "refs/heads",
             "refs/remotes",
         ],

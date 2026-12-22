@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
-use super::runner::{run, run_env, run_raw, run_with_stdin};
+use super::runner::{literal, run, run_env, run_raw, run_with_stdin};
 use crate::error::{Error, Result};
 
 fn check_arg(value: &str, what: &str) -> Result<()> {
@@ -34,11 +34,18 @@ fn inside(repo: &Path, file: &str) -> Result<PathBuf> {
     Ok(repo.join(rel))
 }
 
+const NOT_UTF8: &str = "This file is not UTF-8 text, so editing parts of it here would damage it. Work with the whole file instead.";
+
 // ---- Hunks -----------------------------------------------------------------
 
 /// Applies a patch to the index (`cached`) or the working tree, optionally in reverse.
 /// Used to stage, unstage or discard single hunks.
 pub fn apply_patch(repo: &Path, patch: &str, cached: bool, reverse: bool) -> Result<()> {
+    // The diff was decoded as UTF-8; in another encoding its letters are already lost, and
+    // applying it would write the replacement characters into the file.
+    if patch.contains('\u{FFFD}') {
+        return Err(Error::Other(NOT_UTF8.into()));
+    }
     let mut args = vec!["apply", "--whitespace=nowarn", "--recount"];
     if cached {
         args.push("--cached");
@@ -58,11 +65,13 @@ pub fn apply_patch(repo: &Path, patch: &str, cached: bool, reverse: bool) -> Res
 /// Diff of one file between index and working tree (`staged = false`) or HEAD and index.
 pub fn file_diff(repo: &Path, file: &str, staged: bool) -> Result<String> {
     check_arg(file, "path")?;
+    let file = literal(file);
+    let mut args = vec!["diff", "--no-ext-diff", "--no-textconv"];
     if staged {
-        run(repo, &["diff", "--cached", "--", file])
-    } else {
-        run(repo, &["diff", "--", file])
+        args.push("--cached");
     }
+    args.extend(["--", &file]);
+    run(repo, &args)
 }
 
 // ---- Conflicts and in-progress operations ------------------------------------
@@ -102,19 +111,25 @@ pub fn operation_state(repo: &Path) -> Result<OperationState> {
 
 pub fn read_file(repo: &Path, file: &str) -> Result<String> {
     let p = inside(repo, file)?;
-    let bytes = std::fs::read(&p)?;
-    let text = String::from_utf8_lossy(&bytes).into_owned();
+    // The text is written back when the conflict is saved, so a lossy conversion would
+    // destroy a file in another encoding (or a binary one).
+    let read = || -> Result<String> {
+        String::from_utf8(std::fs::read(&p)?).map_err(|_| Error::Other(NOT_UTF8.into()))
+    };
+    let text = read()?;
     // For the three-way view every conflict also needs the common ancestor ("base").
     // Rewrite the markers in diff3 style when the file still has git's untouched markers.
     let conflicted = text.contains("<<<<<<<") && !text.contains("|||||||");
     if conflicted
         && operation_state(repo)?.conflicts.iter().any(|c| c == file)
-        && run_raw(repo, &["checkout", "--conflict=diff3", "--", file])?
-            .status
-            .success()
+        && run_raw(
+            repo,
+            &["checkout", "--conflict=diff3", "--", &literal(file)],
+        )?
+        .status
+        .success()
     {
-        let bytes = std::fs::read(&p)?;
-        return Ok(String::from_utf8_lossy(&bytes).into_owned());
+        return read();
     }
     Ok(text)
 }
@@ -123,7 +138,7 @@ pub fn read_file(repo: &Path, file: &str) -> Result<String> {
 pub fn resolve_file(repo: &Path, file: &str, content: &str) -> Result<()> {
     let p = inside(repo, file)?;
     std::fs::write(&p, content)?;
-    run(repo, &["add", "--", file])?;
+    run(repo, &["add", "--", &literal(file)])?;
     Ok(())
 }
 
@@ -139,6 +154,7 @@ pub fn resolve_side(repo: &Path, file: &str, side: &str) -> Result<()> {
     // for "ours", no stage 3 for "theirs"). Taking that side means deleting the file;
     // `checkout` would fail with "does not have our version".
     let stage = if side == "ours" { "2" } else { "3" };
+    let file = &literal(file);
     let stages = run(repo, &["ls-files", "-u", "-z", "--", file])?;
     let has_side = stages
         .split('\0')
@@ -167,9 +183,15 @@ pub fn continue_operation(repo: &Path) -> Result<()> {
         Some("rebase") => run_env(repo, &["rebase", "--continue"], &no_editor)?,
         Some("cherry-pick") => run_env(repo, &["cherry-pick", "--continue"], &no_editor)?,
         Some("revert") => run_env(repo, &["revert", "--continue"], &no_editor)?,
-        Some("merge") => run_env(repo, &["commit", "--no-edit"], &no_editor)?,
+        // Without an editor git keeps the "# Conflicts:" lines of its prepared message.
+        Some("merge") => run_env(
+            repo,
+            &["commit", "--no-edit", "--cleanup=strip"],
+            &no_editor,
+        )?,
         _ => return Ok(()),
     };
+    clean_rebase_files(repo);
     Ok(())
 }
 
@@ -260,15 +282,17 @@ pub fn build_todo(steps: &[RebaseStep], msg_dir: &Path) -> Result<String> {
                 std::fs::write(&file, msg)?;
                 let path = file.to_string_lossy().replace('\\', "/");
                 todo.push_str(&format!(
-                    "pick {}\nexec git commit --amend --allow-empty -q -F \"{}\"\n",
-                    s.oid, path
+                    "pick {}\nexec git commit --amend --allow-empty -q -F {}\n",
+                    s.oid,
+                    shell_quote(&path)
                 ));
             }
             other => return Err(Error::Other(format!("Unknown action: {other}"))),
         }
     }
     if steps
-        .first()
+        .iter()
+        .find(|s| s.action != "drop")
         .is_some_and(|s| s.action == "squash" || s.action == "fixup")
     {
         return Err(Error::Other(
@@ -278,9 +302,36 @@ pub fn build_todo(steps: &[RebaseStep], msg_dir: &Path) -> Result<String> {
     Ok(todo)
 }
 
+/// Quotes a path for the POSIX shell git runs `exec` lines and editors with.
+fn shell_quote(path: &str) -> String {
+    format!("'{}'", path.replace('\'', "'\\''"))
+}
+
+const REBASE_FILES: &str = "grafit-rebase-";
+
+/// Removes the todo list and messages of a finished rebase; does nothing during one.
+pub(crate) fn clean_rebase_files(repo: &Path) {
+    let Ok(dir) = git_dir(repo) else { return };
+    if dir.join("rebase-merge").exists() || dir.join("rebase-apply").exists() {
+        return;
+    }
+    for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+        if entry
+            .file_name()
+            .to_string_lossy()
+            .starts_with(REBASE_FILES)
+        {
+            let _ = std::fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 pub fn rebase_interactive(repo: &Path, base: &str, steps: &[RebaseStep]) -> Result<()> {
     check_arg(base, "base")?;
-    let dir = std::env::temp_dir().join(format!("grafit-rebase-{}", uuid::Uuid::new_v4().simple()));
+    clean_rebase_files(repo);
+    // New messages are read while the rebase runs, which can be much later: it may stop at a
+    // conflict and be continued after a restart. They stay until the rebase has ended.
+    let dir = git_dir(repo)?.join(format!("{REBASE_FILES}{}", uuid::Uuid::new_v4().simple()));
     std::fs::create_dir_all(&dir)?;
     let result = (|| {
         let todo = build_todo(steps, &dir)?;
@@ -292,13 +343,13 @@ pub fn rebase_interactive(repo: &Path, base: &str, steps: &[RebaseStep]) -> Resu
         let env = [
             (
                 "GIT_SEQUENCE_EDITOR".to_string(),
-                format!("cp \"{todo_path}\""),
+                format!("cp {}", shell_quote(&todo_path)),
             ),
             ("GIT_EDITOR".to_string(), "true".to_string()),
         ];
         run_env(repo, &["rebase", "-i", "--autostash", base], &env)
     })();
-    let _ = std::fs::remove_dir_all(&dir);
+    clean_rebase_files(repo);
     result.map(|_| ())
 }
 
@@ -516,10 +567,13 @@ pub fn submodules(repo: &Path) -> Result<Vec<Submodule>> {
                 'U' => "conflict",
                 _ => "ok",
             };
-            let mut parts = l[1..].split_whitespace();
-            let oid = parts.next()?.chars().take(7).collect();
-            let path = parts.next()?.to_string();
-            let describe = parts.next().map(|d| d.trim_matches(['(', ')']).to_string());
+            // "oid path (describe)": the path can contain spaces.
+            let (oid, rest) = l[1..].split_once(' ')?;
+            let oid = oid.chars().take(7).collect();
+            let (path, describe) = match rest.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
+                Some((path, d)) => (path.to_string(), Some(d.to_string())),
+                None => (rest.to_string(), None),
+            };
             Some(Submodule {
                 path,
                 oid,
@@ -774,13 +828,11 @@ pub struct Hook {
     pub enabled: bool,
 }
 
+/// Git's own answer covers `core.hooksPath` (with `~`) and linked worktrees, whose hooks
+/// are in the main repository.
 fn hooks_dir(repo: &Path) -> Result<PathBuf> {
-    let custom = config_get(repo, "core.hooksPath")?;
-    Ok(match custom {
-        Some(p) if Path::new(&p).is_absolute() => PathBuf::from(p),
-        Some(p) => repo.join(p),
-        None => git_dir(repo)?.join("hooks"),
-    })
+    let path = run(repo, &["rev-parse", "--git-path", "hooks"])?;
+    Ok(repo.join(path.trim_end_matches(['\r', '\n'])))
 }
 
 pub fn hooks(repo: &Path) -> Result<Vec<Hook>> {
@@ -833,9 +885,10 @@ pub fn format_patch(repo: &Path, oid: &str, dest: &Path) -> Result<Vec<String>> 
 
 /// Applies a patch file: mailbox patches (`format-patch`) become commits, plain diffs change files.
 pub fn apply_patch_file(repo: &Path, file: &Path) -> Result<String> {
-    let text = std::fs::read_to_string(file)?;
+    // Patches keep the encoding of the files they change, so this may not be UTF-8.
+    let text = std::fs::read(file)?;
     let f = file.to_string_lossy().to_string();
-    if text.starts_with("From ") {
+    if text.starts_with(b"From ") {
         run(repo, &["am", "--3way", &f])
     } else {
         run(repo, &["apply", "--3way", &f])
@@ -1237,5 +1290,88 @@ A again A@X
         assert_eq!(locks[0].path, "art/hero.psd");
         assert_eq!(locks[0].owner, "dev-a");
         assert!(parse_lfs_locks("not json").is_empty());
+    }
+
+    #[test]
+    fn a_reworded_message_survives_a_conflict_before_it() {
+        let dir = repo();
+        let p = dir.path();
+        commit(p, "a.txt", "base\n", "base");
+        commit(p, "a.txt", "one\n", "one");
+        commit(p, "a.txt", "two\n", "two");
+        commit(p, "b.txt", "b\n", "three");
+        let oids: Vec<String> = rebase_commits(p, "HEAD~3")
+            .unwrap()
+            .into_iter()
+            .map(|c| c.oid)
+            .collect();
+        let step = |action: &str, oid: &str, message: Option<&str>| RebaseStep {
+            action: action.into(),
+            oid: oid.into(),
+            message: message.map(str::to_string),
+        };
+        // Without "one", "two" conflicts; the reworded commit comes after that stop.
+        let steps = [
+            step("drop", &oids[0], None),
+            step("pick", &oids[1], None),
+            step("reword", &oids[2], Some("it's \"three\"")),
+        ];
+        assert!(rebase_interactive(p, "HEAD~3", &steps).is_err());
+        assert_eq!(operation_state(p).unwrap().conflicts, ["a.txt"]);
+        resolve_file(p, "a.txt", "two\n").unwrap();
+        continue_operation(p).unwrap();
+        assert_eq!(subjects(p), ["it's \"three\"", "two", "base"]);
+        let left = fs::read_dir(p.join(".git"))
+            .unwrap()
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(REBASE_FILES));
+        assert!(!left, "helper files are removed after the rebase");
+
+        // Squashing into a dropped commit has nothing to go into.
+        let steps = [step("drop", &oids[0], None), step("squash", &oids[1], None)];
+        assert!(build_todo(&steps, p).is_err());
+    }
+
+    #[test]
+    fn hunks_can_be_staged_whatever_the_diff_settings_are() {
+        let dir = repo();
+        let p = dir.path();
+        commit(p, "[a].txt", "one\n", "first");
+        run(p, &["config", "diff.noprefix", "true"]).unwrap();
+        run(p, &["config", "color.diff", "always"]).unwrap();
+        run(p, &["config", "diff.external", "false"]).unwrap();
+        fs::write(p.join("[a].txt"), "two\n").unwrap();
+        let diff = file_diff(p, "[a].txt", false).unwrap();
+        apply_patch(p, &diff, true, false).unwrap();
+        assert!(file_diff(p, "[a].txt", true).unwrap().contains("+two"));
+    }
+
+    #[test]
+    fn text_in_another_encoding_is_never_rewritten() {
+        let dir = repo();
+        let p = dir.path();
+        // "привет" in Windows-1251.
+        let old = b"\xef\xf0\xe8\xe2\xe5\xf2\n";
+        fs::write(p.join("a.txt"), old).unwrap();
+        run(p, &["add", "."]).unwrap();
+        run(p, &["commit", "-q", "-m", "first"]).unwrap();
+        assert!(read_file(p, "a.txt").is_err());
+        fs::write(p.join("a.txt"), "x\n").unwrap();
+        let diff = file_diff(p, "a.txt", false).unwrap();
+        assert!(apply_patch(p, &diff, false, true).is_err());
+        assert_eq!(fs::read(p.join("a.txt")).unwrap(), b"x\n");
+    }
+
+    #[test]
+    fn a_linked_worktree_shows_the_hooks_of_its_repository() {
+        let dir = repo();
+        let p = dir.path();
+        commit(p, "a.txt", "1\n", "first");
+        fs::create_dir_all(p.join(".git/hooks")).unwrap();
+        fs::write(p.join(".git/hooks/pre-commit"), "#!/bin/sh\n").unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let tree = other.path().join("tree");
+        worktree_add(p, &tree.to_string_lossy(), "side", true).unwrap();
+        assert!(hooks(&tree).unwrap().iter().any(|h| h.name == "pre-commit"));
     }
 }
