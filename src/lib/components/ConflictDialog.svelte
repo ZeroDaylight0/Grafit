@@ -3,6 +3,7 @@
   import { api } from "$lib/api";
   import { i18n, fmt } from "$lib/i18n/index.svelte";
   import { project } from "$lib/stores/project.svelte";
+  import { localizeGitError } from "$lib/gitHints";
   import { toasts } from "$lib/stores/toasts.svelte";
   import { parseConflicts, resolveConflicts, type Choice, type ConflictPart } from "$lib/git/patch";
   import Icon from "./Icon.svelte";
@@ -44,10 +45,10 @@
         parts = parseConflicts(text);
         const n = parts.filter((p) => p.kind === "conflict").length;
         choices = Array(n).fill(undefined);
-        custom = parts.filter((p) => p.kind === "conflict").map((p) => (p.kind === "conflict" ? `${p.ours}\n${p.theirs}` : ""));
+        custom = parts.filter((p) => p.kind === "conflict").map((p) => (p.kind === "conflict" ? [p.oursEmpty ? [] : p.ours, p.theirsEmpty ? [] : p.theirs].flat().join("\n") : ""));
       },
       (e) => {
-        if (current === f) error = String(e);
+        if (current === f) error = localizeGitError(String(e));
       },
     );
   });

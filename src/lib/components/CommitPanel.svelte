@@ -135,10 +135,11 @@
     for (const p of paths) if (!draft.assigned.has(p)) selected.add(p);
   }
 
-  // Renames need both paths in the commit so the old name is removed too.
+  // Renames need both paths in the commit so the old name is removed too. A copy leaves the
+  // original in place, and its own changes were not picked.
   const withOrig = (paths: string[]) => {
     const out = new Set(paths);
-    for (const f of files) if (out.has(f.path) && f.origPath) out.add(f.origPath);
+    for (const f of files) if (f.kind === "renamed" && out.has(f.path) && f.origPath) out.add(f.origPath);
     return [...out];
   };
 

@@ -2,7 +2,7 @@
   import { onMount } from "svelte";
   import { api, type Diff, type ToolRequest, type MergeFiles } from "$lib/api";
   import { i18n, fmt } from "$lib/i18n/index.svelte";
-  import { parseConflicts, resolveConflicts, type Choice, type ConflictPart } from "$lib/git/patch";
+  import { diffBody, parseConflicts, resolveConflicts, type Choice, type ConflictPart } from "$lib/git/patch";
   import Icon from "./Icon.svelte";
 
   let { request }: { request: ToolRequest } = $props();
@@ -36,8 +36,7 @@
       dels = [];
       adds = [];
     };
-    for (const line of text.split("\n")) {
-      if (line.startsWith("diff ") || line.startsWith("index ") || line.startsWith("--- ") || line.startsWith("+++ ")) continue;
+    for (const line of diffBody(text)) {
       const h = /^@@ -(\d+)(?:,\d+)? \+(\d+)(?:,\d+)? @@(.*)$/.exec(line);
       if (h) {
         flush();
@@ -79,7 +78,7 @@
         parts = parseConflicts(files.merged);
         const n = parts.filter((p) => p.kind === "conflict").length;
         choices = Array(n).fill(undefined);
-        custom = parts.flatMap((p) => (p.kind === "conflict" ? [`${p.ours}\n${p.theirs}`] : []));
+        custom = parts.flatMap((p) => (p.kind === "conflict" ? [[p.oursEmpty ? [] : p.ours, p.theirsEmpty ? [] : p.theirs].flat().join("\n")] : []));
       }
     } catch (e) {
       error = String(e);
