@@ -323,6 +323,27 @@ fn git_dir(repo: &Path) -> Result<PathBuf> {
     ))
 }
 
+/// Whether every error of `git add` is about a repository without commits. Newer git adds
+/// a second line, "unable to index file", for the same folder; for any other path that line
+/// means a file was not saved.
+fn only_empty_repos(stderr: &str) -> bool {
+    const EMPTY: &str = " does not have a commit checked out";
+    let errors: Vec<&str> = stderr
+        .lines()
+        .filter_map(|l| l.strip_prefix("error: "))
+        .collect();
+    let repos: Vec<&str> = errors
+        .iter()
+        .filter_map(|e| e.strip_suffix(EMPTY))
+        .collect();
+    !repos.is_empty()
+        && errors.iter().all(|e| {
+            e.ends_with(EMPTY)
+                || e.strip_prefix("unable to index file ")
+                    .is_some_and(|path| repos.contains(&path))
+        })
+}
+
 /// The whole working tree as a tree object, built in a throwaway index so the real one
 /// stays as the user left it.
 pub fn worktree_tree(repo: &Path) -> Result<String> {
@@ -357,12 +378,7 @@ pub fn worktree_tree(repo: &Path) -> Result<String> {
             // A folder with a freshly created repository inside (no commits yet) cannot be
             // added by git. That must not block every reset and rebase; anything else that
             // could not be saved still does.
-            let errors = String::from_utf8_lossy(&out.stderr);
-            let only_empty_repos = errors.contains("does not have a commit checked out")
-                && errors
-                    .lines()
-                    .filter(|l| l.starts_with("error:"))
-                    .all(|l| l.ends_with("does not have a commit checked out"));
+            let only_empty_repos = only_empty_repos(&String::from_utf8_lossy(&out.stderr));
             if out.status.success() || only_empty_repos {
                 run_env(repo, &["write-tree"], &envs)
             } else {
@@ -646,6 +662,19 @@ mod tests {
             let saved = run(p, &["show", &format!("{tree}:a.txt")]).unwrap();
             assert_eq!(saved, format!("edited {i:02}\n"));
         }
+    }
+
+    #[test]
+    fn only_errors_about_empty_repositories_are_ignored() {
+        let old = "error: 'inner/' does not have a commit checked out";
+        let new = format!("{old}\nerror: unable to index file 'inner/'");
+        assert!(only_empty_repos(old));
+        assert!(only_empty_repos(&new));
+        assert!(!only_empty_repos(&format!(
+            "{new}\nerror: unable to index file 'secret.txt'"
+        )));
+        assert!(!only_empty_repos("error: unable to index file 'a.txt'"));
+        assert!(!only_empty_repos(""));
     }
 
     #[test]
