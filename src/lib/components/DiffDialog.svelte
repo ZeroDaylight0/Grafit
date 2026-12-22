@@ -6,7 +6,7 @@
   import { project } from "$lib/stores/project.svelte";
   import { settings } from "$lib/stores/settings.svelte";
   import { toasts } from "$lib/stores/toasts.svelte";
-  import { parseDiff, hunkPatch, hunkStats, linesPatch, type ParsedDiff } from "$lib/git/patch";
+  import { diffBody, parseDiff, hunkPatch, hunkStats, linesPatch, type ParsedDiff } from "$lib/git/patch";
   import { tip } from "$lib/tooltip";
   import Icon from "./Icon.svelte";
   import DiffBlock from "./stage/DiffBlock.svelte";
@@ -110,7 +110,7 @@
   }
 
   const plainLines = $derived(
-    diff && !diff.binary && !parsed ? diff.text.split("\n").filter((l) => !/^(diff |index |--- |\+\+\+ |new file mode|deleted file mode)/.test(l)) : [],
+    diff && !diff.binary && !parsed ? diffBody(diff.text) : [],
   );
   const kind = (l: string) => (l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "ctx");
   const stats = $derived.by(() => {

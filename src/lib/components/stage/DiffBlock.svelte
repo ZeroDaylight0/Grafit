@@ -2,6 +2,7 @@
   import { i18n } from "$lib/i18n/index.svelte";
   import { movedLines } from "$lib/diff/moved";
   import { hunkWords } from "$lib/diff/words";
+  import { diffBody } from "$lib/git/patch";
   import VirtualRows from "../VirtualRows.svelte";
   import DiffLine from "./DiffLine.svelte";
 
@@ -13,7 +14,7 @@
 
   const VIRTUAL_FROM = 1500;
 
-  const lines = $derived(text.split("\n").filter((l) => !/^(diff |index |--- |\+\+\+ |new file mode|deleted file mode|similarity |rename )/.test(l)));
+  const lines = $derived(diffBody(text));
   const words = $derived(hunkWords(lines));
   const moved = $derived(movedLines(lines));
   const kind = (l: string) => (l.startsWith("@@") ? "hunk" : l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : "ctx");

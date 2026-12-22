@@ -5,6 +5,7 @@
   import { i18n, fmt } from "$lib/i18n/index.svelte";
   import { project } from "$lib/stores/project.svelte";
   import { looksSecret } from "$lib/git/checks";
+  import { localizeGitError } from "$lib/gitHints";
   import { pickFolder } from "$lib/folders";
   import FileList from "./FileList.svelte";
   import CommitPanel from "./CommitPanel.svelte";
@@ -56,7 +57,10 @@
 
   async function discard(c: FileChange) {
     diffOf = null;
-    await project.op(i18n.t.hub.discardFailed, (p) => api.filesDiscard(p, [{ path: c.path, untracked: c.kind === "untracked" }]), fmt(i18n.t.hub.discarded, { path: c.path }));
+    const items = [{ path: c.path, untracked: c.kind === "untracked" }];
+    // Undoing a rename also brings the old name back, unless a new file took its place.
+    if (c.kind === "renamed" && c.origPath && !files.some((f) => f.path === c.origPath)) items.push({ path: c.origPath, untracked: false });
+    await project.op(i18n.t.hub.discardFailed, (p) => api.filesDiscard(p, items), fmt(i18n.t.hub.discarded, { path: c.path }));
   }
 
   async function undoLast() {
@@ -134,7 +138,10 @@
       if (done.length === 1) toasts.ok(text, undefined, { label: i18n.t.hub.undoCommit, run: undoLast });
       else toasts.ok(text);
     } catch (e) {
-      notice = { kind: "error", text: String(e) };
+      notice = { kind: "error", text: localizeGitError(String(e)) };
+      // Some of several commits may have landed before the failure.
+      await project.refresh();
+      project.revision++;
     } finally {
       busy = false;
     }

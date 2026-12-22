@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use serde::Serialize;
 
 use super::history::{DIFF_LIMIT, Diff};
-use super::runner::{run, run_limited, run_raw, run_with_stdin};
+use super::runner::{literal, run, run_limited, run_raw, run_with_stdin};
 use super::{safety, status};
 use crate::error::{Error, Result};
 
@@ -296,7 +296,15 @@ pub fn diff(repo: &Path, branch: &str, file: &str) -> Result<Diff> {
     let tree = current_tree(repo, &f)?;
     let (text, cut) = run_limited(
         repo,
-        &["diff", "--no-renames", &f.base, &tree, "--", file],
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-renames",
+            &f.base,
+            &tree,
+            "--",
+            &literal(file),
+        ],
         DIFF_LIMIT,
     )?;
     Ok(Diff::new(text, cut))
@@ -312,6 +320,7 @@ pub fn take(repo: &Path, branch: &str, files: &[String]) -> Result<()> {
     let tree = current_tree(repo, &f)?;
     let mut args = vec![
         "diff",
+        "--no-ext-diff",
         "--binary",
         "--full-index",
         "--no-renames",
@@ -319,7 +328,8 @@ pub fn take(repo: &Path, branch: &str, files: &[String]) -> Result<()> {
         tree.as_str(),
         "--",
     ];
-    args.extend(files.iter().map(String::as_str));
+    let specs: Vec<String> = files.iter().map(|f| literal(f)).collect();
+    args.extend(specs.iter().map(String::as_str));
     let output = run_raw(repo, &args)?;
     if !output.status.success() {
         return Err(Error::Git(

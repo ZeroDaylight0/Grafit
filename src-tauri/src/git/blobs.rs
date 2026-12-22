@@ -7,7 +7,7 @@ use base64::Engine;
 use serde::Serialize;
 
 use super::history::{DIFF_LIMIT, Diff};
-use super::runner::{run_limited, run_raw};
+use super::runner::{literal, run_limited, run_raw};
 use crate::error::{Error, Result};
 
 /// Larger files are not worth decoding in the interface.
@@ -96,6 +96,7 @@ pub fn pair(repo: &Path, file: &str, old_file: Option<&str>, oid: Option<&str>) 
 /// applied as a patch.
 pub fn diff_ignoring_space(repo: &Path, file: &str, oid: Option<&str>) -> Result<Diff> {
     check_path(file)?;
+    let file = &literal(file);
     let flags = ["-w", "--ignore-blank-lines"];
     let (text, cut) = match oid {
         Some(oid) => {
@@ -104,6 +105,7 @@ pub fn diff_ignoring_space(repo: &Path, file: &str, oid: Option<&str>) -> Result
                 repo,
                 &[
                     "show",
+                    "--no-ext-diff",
                     "--format=",
                     "--first-parent",
                     "-M",
@@ -118,7 +120,16 @@ pub fn diff_ignoring_space(repo: &Path, file: &str, oid: Option<&str>) -> Result
         }
         None => run_limited(
             repo,
-            &["diff", "-M", flags[0], flags[1], "HEAD", "--", file],
+            &[
+                "diff",
+                "--no-ext-diff",
+                "-M",
+                flags[0],
+                flags[1],
+                "HEAD",
+                "--",
+                file,
+            ],
             DIFF_LIMIT,
         )?,
     };

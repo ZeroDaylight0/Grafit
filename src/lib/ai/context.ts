@@ -1,5 +1,6 @@
 /** Builds the assistant's system prompt: how to behave, plus the open repository if sharing is on. */
 import { api } from "$lib/api";
+import { looksSecret } from "$lib/git/checks";
 import { project } from "$lib/stores/project.svelte";
 
 /** Keeps requests small and cheap: diffs beyond this are cut. */
@@ -55,6 +56,8 @@ export async function systemPrompt(share: boolean): Promise<string> {
   const diffs: string[] = [];
   for (const f of s.files) {
     if (budget <= 0) break;
+    // Passwords and private keys never leave the computer, even with sharing on.
+    if (looksSecret(f.path) || (f.origPath && looksSecret(f.origPath))) continue;
     if (f.kind === "deleted" || SKIP_DIFF.test(f.path)) continue;
     try {
       const d = await api.worktreeDiff(repo.path, f.path, f.kind === "untracked");

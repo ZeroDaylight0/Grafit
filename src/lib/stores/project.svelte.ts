@@ -1,6 +1,6 @@
 import { listen } from "@tauri-apps/api/event";
 import { invoke } from "@tauri-apps/api/core";
-import { api, isTauri, type CloneOptions, type GitProgress, type RepoInfo, type Status } from "$lib/api";
+import { api, isTauri, type CloneOptions, type FileList, type GitProgress, type RepoInfo, type Status } from "$lib/api";
 import { safety } from "$lib/stores/safety.svelte";
 import { settings } from "$lib/stores/settings.svelte";
 import { toasts } from "$lib/stores/toasts.svelte";
@@ -47,6 +47,8 @@ class Project {
   #queued = false;
 
   #lastFetch = 0;
+  /** Counts opened projects, so a slow one cannot replace a project opened after it. */
+  #opening = 0;
 
   init() {
     this.recent = loadRecent();
@@ -79,10 +81,13 @@ class Project {
   }
 
   async open(path: string) {
+    const turn = ++this.#opening;
     this.loading = true;
     this.error = null;
     try {
-      this.repo = await api.repoOpen(path);
+      const repo = await api.repoOpen(path);
+      if (turn !== this.#opening) return;
+      this.repo = repo;
       this.status = null;
       this.allFiles = [];
       this.#filesStamp = undefined;
@@ -92,9 +97,9 @@ class Project {
       await this.refresh();
       if (settings.fetchOnOpen && this.repo?.isRepo && this.repo.remotes.length) void this.fetch(true);
     } catch (e) {
-      this.error = String(e);
+      if (turn === this.#opening) this.error = String(e);
     } finally {
-      this.loading = false;
+      if (turn === this.#opening) this.loading = false;
     }
   }
 
@@ -230,7 +235,15 @@ class Project {
       do {
         this.#queued = false;
         const path: string = this.repo.path;
-        const [status, list] = await Promise.all([api.repoStatus(path), api.repoFiles(path, this.#filesStamp)]);
+        let status: Status;
+        let list: FileList;
+        try {
+          [status, list] = await Promise.all([api.repoStatus(path), api.repoFiles(path, this.#filesStamp)]);
+        } catch (e) {
+          // A failure of the previous project must not stop the refresh of the current one.
+          if (this.repo?.path === path) throw e;
+          continue;
+        }
         if (this.repo?.path === path) {
           this.status = status;
           // Unchanged index: keep the list (a large repository's is tens of MB).
@@ -247,6 +260,8 @@ class Project {
   }
 
   close() {
+    this.#opening++;
+    this.loading = false;
     if (isTauri) invoke("unwatch_repo").catch(() => {});
     this.repo = null;
     this.status = null;

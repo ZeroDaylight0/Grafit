@@ -24,6 +24,12 @@ const ru: Record<string, string> = {
     "У репозитория ещё нет remote. Опубликуйте его или добавьте remote.",
   "This branch is not published yet, so there is nothing to pull. Push it first.":
     "Ветка ещё не опубликована, подтягивать нечего. Сначала сделайте Push.",
+  "Some of these files still have conflicts. Resolve them first.":
+    "В некоторых из этих файлов ещё есть конфликты. Сначала разрешите их.",
+  "A merge or another operation is not finished yet. Continue or abort it first.":
+    "Слияние или другая операция ещё не завершена. Сначала продолжите её или отмените.",
+  "This file is not UTF-8 text, so editing parts of it here would damage it. Work with the whole file instead.":
+    "Файл не в кодировке UTF-8, поэтому правка его частей здесь повредит его. Работайте с файлом целиком.",
   "Git is not installed": "Git не установлен",
   "Commit message is empty": "Сообщение коммита пустое",
   "No files selected for the commit": "Для коммита не выбрано ни одного файла",

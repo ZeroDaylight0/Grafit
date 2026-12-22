@@ -42,8 +42,9 @@ pub fn remotes(repo: &Path) -> Result<Vec<Remote>> {
     let out = run(repo, &["remote", "-v"])?;
     let mut list: Vec<Remote> = Vec::new();
     for line in out.lines() {
-        let mut parts = line.split_whitespace();
-        if let (Some(name), Some(url), Some("(push)")) = (parts.next(), parts.next(), parts.next())
+        // "name<TAB>url (push)"; the url of a local remote can contain spaces.
+        if let Some((name, rest)) = line.split_once('\t')
+            && let Some(url) = rest.strip_suffix(" (push)")
         {
             list.push(Remote {
                 name: name.to_string(),
@@ -186,6 +187,18 @@ pub fn init(path: &Path, default_branch: &str) -> Result<RepoInfo> {
 mod tests {
     use super::*;
     use std::fs;
+
+    #[test]
+    fn reads_remotes_with_spaces_in_the_path() {
+        let d = tempfile::tempdir().unwrap();
+        run(d.path(), &["init", "-q"]).unwrap();
+        run(
+            d.path(),
+            &["remote", "add", "origin", "/srv/my repos/a.git"],
+        )
+        .unwrap();
+        assert_eq!(remotes(d.path()).unwrap()[0].url, "/srv/my repos/a.git");
+    }
 
     #[test]
     fn derives_clone_folder_names() {

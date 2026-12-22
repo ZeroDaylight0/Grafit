@@ -180,11 +180,14 @@
     wanted = n;
     api.repoLog(path, n, 0).then(
       (list) => {
+        // Another repository was opened while this one was read.
+        if (project.repo?.path !== path) return;
+        error = null;
         commits = list;
         exhausted = list.length < n;
         if (selected && !list.some((c) => c.oid === selected!.oid)) selected = null;
       },
-      (e) => (error = String(e)),
+      (e) => project.repo?.path === path && (error = String(e)),
     );
   });
 

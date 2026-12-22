@@ -77,7 +77,9 @@ fn read(p: &Path) -> Result<String> {
             p.display()
         )));
     }
-    Ok(String::from_utf8_lossy(&bytes).into_owned())
+    // The merge result is written back, so a lossy conversion would damage the file.
+    String::from_utf8(bytes)
+        .map_err(|_| Error::Other(format!("{} is not UTF-8 text.", p.display())))
 }
 
 /// The two sides as one unified diff, from git itself so whitespace and rename rules match.
@@ -86,7 +88,16 @@ pub fn diff(local: &Path, remote: &Path) -> Result<Diff> {
     let (l, r) = (local.to_string_lossy(), remote.to_string_lossy());
     let (text, truncated) = run_limited_ok(
         dir,
-        &["diff", "--no-index", "--no-color", "--", &l, &r],
+        // `git difftool` starts Grafit with itself set as the external diff program.
+        &[
+            "diff",
+            "--no-ext-diff",
+            "--no-index",
+            "--no-color",
+            "--",
+            &l,
+            &r,
+        ],
         4 * 1024 * 1024,
         &[0, 1],
     )?;

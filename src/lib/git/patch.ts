@@ -29,6 +29,19 @@ export function parseDiff(text: string): ParsedDiff {
   return { head, hunks };
 }
 
+/**
+ * The lines of a diff without file headers. Inside a hunk `--- x` and `+++ x` are changed
+ * lines (a removed SQL comment, for example), so only lines outside hunks are left out.
+ */
+export function diffBody(text: string): string[] {
+  let inHunk = false;
+  return text.split("\n").filter((l) => {
+    if (l.startsWith("diff ")) inHunk = false;
+    else if (l.startsWith("@@")) inHunk = true;
+    return inHunk || !/^(diff |index |--- |\+\+\+ |new file mode|deleted file mode|similarity |rename )/.test(l);
+  });
+}
+
 /** A patch with the file header and just one hunk. */
 export function hunkPatch(diff: ParsedDiff, index: number): string {
   const h = diff.hunks[index];
@@ -84,7 +97,17 @@ export function hunkStats(h: Hunk): { add: number; del: number } {
 
 export type ConflictPart =
   | { kind: "text"; text: string }
-  | { kind: "conflict"; ours: string; base: string | null; theirs: string; oursLabel: string; theirsLabel: string };
+  | {
+      kind: "conflict";
+      ours: string;
+      base: string | null;
+      theirs: string;
+      oursLabel: string;
+      theirsLabel: string;
+      /** The side has no lines at all (it deleted them), which is not the same as one blank line. */
+      oursEmpty: boolean;
+      theirsEmpty: boolean;
+    };
 
 /** Splits a file with `<<<<<<<` / `=======` / `>>>>>>>` markers into plain text and conflicts. */
 export function parseConflicts(content: string): ConflictPart[] {
@@ -103,23 +126,27 @@ export function parseConflicts(content: string): ConflictPart[] {
       let hasBase = false;
       const theirs: string[] = [];
       i++;
+      const end = lines.findIndex((x, k) => k >= i && x.startsWith(">>>>>>>"));
+      const withBase = lines.slice(i, end === -1 ? undefined : end).some((x) => x.startsWith("|||||||"));
       // diff3 style adds the common ancestor ("base") between ||||||| and =======.
       let section: "ours" | "base" | "theirs" = "ours";
       let theirsLabel = "";
       while (i < lines.length && !lines[i].startsWith(">>>>>>>")) {
         const x = lines[i];
-        if (x.startsWith("|||||||")) {
+        if (section === "ours" && x.startsWith("|||||||")) {
           section = "base";
           hasBase = true;
         }
-        else if (x.startsWith("=======")) section = "theirs";
+        // Only the first separator counts: "=======" is also an underline in Markdown and
+        // reStructuredText, and such a line of the file itself must not get lost.
+        else if (/^=======\r?$/.test(x) && section === (withBase ? "base" : "ours")) section = "theirs";
         else if (section === "ours") ours.push(x);
         else if (section === "base") base.push(x);
         else if (section === "theirs") theirs.push(x);
         i++;
       }
       if (i < lines.length) theirsLabel = lines[i].slice(7).trim();
-      parts.push({ kind: "conflict", ours: ours.join("\n"), base: hasBase ? base.join("\n") : null, theirs: theirs.join("\n"), oursLabel, theirsLabel });
+      parts.push({ kind: "conflict", ours: ours.join("\n"), base: hasBase ? base.join("\n") : null, theirs: theirs.join("\n"), oursLabel, theirsLabel, oursEmpty: !ours.length, theirsEmpty: !theirs.length });
       i++;
       continue;
     }
@@ -136,15 +163,18 @@ export type Choice = "ours" | "theirs" | "both" | "custom";
 export function resolveConflicts(parts: ConflictPart[], choices: Choice[], custom: string[]): string {
   let k = 0;
   return parts
-    .map((p) => {
+    .flatMap((p) => {
       if (p.kind === "text") return p.text;
       const c = choices[k];
       const own = custom[k];
       k++;
-      if (c === "ours") return p.ours;
-      if (c === "theirs") return p.theirs;
-      if (c === "both") return [p.ours, p.theirs].filter(Boolean).join("\n");
-      return own ?? "";
+      // A side without lines adds nothing, not an empty line.
+      const ours = p.oursEmpty ? [] : [p.ours];
+      const theirs = p.theirsEmpty ? [] : [p.theirs];
+      if (c === "ours") return ours;
+      if (c === "theirs") return theirs;
+      if (c === "both") return [...ours, ...theirs];
+      return own ? [own] : [];
     })
     .join("\n");
 }
